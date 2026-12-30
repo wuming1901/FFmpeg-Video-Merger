@@ -7,10 +7,9 @@ FFmpeg 视频合并工具（Tkinter GUI）
 2. 按文件名自然排序（例如 001、002、010 或 1、2、10）；
 3. 合并前最多预览 100 个文件：前 80 个 + 最后 20 个；
 4. 输出文件名、输出文件夹均可修改，默认使用输入文件夹名 + 第一个视频的扩展名；
-5. 调用 FFmpeg concat demuxer 合并；默认视频和音频都流复制（-c copy），不重新编码；
-6. 可选“重编码音频”：视频仍然流复制，音频重新编码为 AAC/AC3；会自动检测并统一不一致的音频采样率/声道，用于修复播放中途中断/时间戳异常；
-7. 在界面中实时显示 FFmpeg 日志；
-8. 重复选择同一文件夹时，会自动排除与默认输出同名的旧合并结果。
+5. 调用 FFmpeg concat demuxer，使用流复制（-c copy）合并视频和音频，不重新编码；
+6. 在界面中实时显示 FFmpeg 日志；
+7. 重复选择同一文件夹时，会自动排除与默认输出同名的旧合并结果。
 
 启动：直接双击本文件（.pyw，不显示黑色命令行窗口）。
 注意：本文件不要写 #! 开头的 shebang，否则 pyw.exe 可能改用带控制台的
@@ -20,8 +19,6 @@ python.exe 来运行，从而重新出现黑框。
 
 from __future__ import annotations
 
-import glob
-import json
 import os
 import queue
 import re
@@ -30,7 +27,6 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -65,10 +61,6 @@ RESERVED_WINDOWS_NAMES = {
 
 # 本工具生成的临时输出文件前缀；重新扫描文件夹时忽略它们。
 TEMP_PREFIX = ".vmerge_"
-
-
-class MergeCancelled(Exception):
-    """用户取消了合并。"""
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -216,166 +208,6 @@ def find_ffmpeg(script_dir: Path) -> Optional[Path]:
     return None
 
 
-def ffmpeg_has_encoder(ffmpeg: Path, name: str) -> bool:
-    try:
-        proc = subprocess.run(
-            [str(ffmpeg), "-hide_banner", "-encoders"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
-    except OSError:
-        return False
-    output = proc.stdout or ""
-    return bool(re.search(rf"^\s*A\S*\s+{re.escape(name)}\b", output, re.MULTILINE))
-
-
-def ffmpeg_has_filter(ffmpeg: Path, name: str) -> bool:
-    try:
-        proc = subprocess.run(
-            [str(ffmpeg), "-hide_banner", "-filters"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
-    except OSError:
-        return False
-    output = proc.stdout or ""
-    return bool(re.search(rf"^\s*\S*\s+{re.escape(name)}\b", output, re.MULTILINE))
-
-
-def choose_audio_encoder(ffmpeg: Optional[Path]) -> Optional[str]:
-    """选择可用的音频编码器：优先 AAC，其次 AC3/EAC3。"""
-    if ffmpeg is None or not ffmpeg.is_file():
-        return None
-    for name in ("aac", "ac3", "eac3"):
-        if ffmpeg_has_encoder(ffmpeg, name):
-            return name
-    return None
-
-
-def find_full_ffmpeg(script_dir: Path, current: Optional[Path]) -> Optional[Path]:
-    """查找带 AAC 编码器和重采样滤镜的完整版 FFmpeg。"""
-    candidates: List[Path] = []
-
-    env_path = os.environ.get("FFMPEG_FULL_PATH", "").strip()
-    if env_path:
-        candidate = Path(clean_user_path(env_path))
-        if candidate.is_dir():
-            candidate = candidate / FFMPEG_NAME
-        candidates.append(candidate)
-
-    candidates.extend([
-        script_dir / "ffmpeg_full.exe",
-        script_dir / "ffmpeg_full" / FFMPEG_NAME,
-    ])
-
-    patterns = [
-        r"D:\Program Files\红果短剧*\resources\bin\ffmpeg.exe",
-        r"C:\Program Files\红果短剧*\resources\bin\ffmpeg.exe",
-        r"C:\Program Files\FormatFactory\ffmpeg.exe",
-        r"C:\ffmpeg\bin\ffmpeg.exe",
-        r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
-        r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
-    ]
-    for pattern in patterns:
-        candidates.extend(Path(item) for item in glob.glob(pattern))
-
-    found = shutil.which("ffmpeg")
-    if found:
-        candidates.append(Path(found))
-    if current is not None:
-        candidates.append(current)
-
-    seen = set()
-    for candidate in candidates:
-        key = os.path.normcase(os.path.abspath(str(candidate)))
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if not candidate.is_file():
-                continue
-        except OSError:
-            continue
-        if ffmpeg_has_encoder(candidate, "aac") and ffmpeg_has_filter(candidate, "aresample"):
-            return candidate.resolve()
-    return None
-
-
-def find_ffprobe(ffmpeg_path: Optional[Path]) -> Optional[Path]:
-    if ffmpeg_path is not None:
-        probe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
-        candidate = ffmpeg_path.with_name(probe_name)
-        if candidate.is_file():
-            return candidate.resolve()
-    found = shutil.which("ffprobe")
-    if found:
-        return Path(found).resolve()
-    return None
-
-
-def probe_audio_signature(
-    ffprobe: Optional[Path], input_path: Path
-) -> Optional[Tuple[str, str, int, int]]:
-    """返回 (codec, profile, sample_rate, channels)；没有音频流返回 None。"""
-    if ffprobe is None:
-        raise RuntimeError("找不到 ffprobe，无法检查音频参数。")
-    cmd = [
-        str(ffprobe),
-        "-v", "error",
-        "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,profile,sample_rate,channels",
-        "-of", "json",
-        str(input_path),
-    ]
-    proc = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=CREATE_NO_WINDOW,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"无法检查音频参数：{input_path}\n{proc.stderr.strip()}")
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"ffprobe 输出无法解析：{input_path}") from exc
-    streams = data.get("streams") or []
-    if not streams:
-        return None
-    stream = streams[0]
-    return (
-        str(stream.get("codec_name") or "").lower(),
-        str(stream.get("profile") or "").lower(),
-        int(stream.get("sample_rate") or 0),
-        int(stream.get("channels") or 0),
-    )
-
-
-def choose_audio_target(
-    signatures: Iterable[Optional[Tuple[str, str, int, int]]]
-) -> Optional[Tuple[str, str, int, int]]:
-    """以多数文件的采样率/声道为目标，编码统一为 AAC LC。"""
-    valid = [sig for sig in signatures if sig is not None]
-    if not valid:
-        return None
-    majority = Counter(valid).most_common(1)[0][0]
-    return ("aac", "lc", majority[2] or 44100, majority[3] or 2)
-
-
 def open_folder(folder: Path) -> None:
     """在系统文件管理器中打开文件夹。"""
     if os.name == "nt":
@@ -390,13 +222,6 @@ class VideoMergeApp:
     def __init__(self, root: tk.Tk, ffmpeg_path: Optional[Path]) -> None:
         self.root = root
         self.ffmpeg_path = ffmpeg_path
-        self.ffmpeg_full_path = find_full_ffmpeg(
-            Path(__file__).resolve().parent, ffmpeg_path
-        )
-        self.ffprobe_path = find_ffprobe(self.ffmpeg_full_path or ffmpeg_path)
-        self.audio_encoder = choose_audio_encoder(
-            self.ffmpeg_full_path or ffmpeg_path
-        )
 
         self.files: List[Path] = []
         self.input_dir: Optional[Path] = None
@@ -414,13 +239,6 @@ class VideoMergeApp:
         self.output_name_var = tk.StringVar()
         self.output_dir_var = tk.StringVar()
         self.output_path_var = tk.StringVar(value="输出文件：尚未设置")
-        self.reencode_audio_var = tk.BooleanVar(value=False)
-        if self.audio_encoder:
-            audio_source = "（完整版）" if self.ffmpeg_full_path and self.audio_encoder == "aac" else ""
-            audio_hint = f"当前音频编码：{self.audio_encoder.upper()}{audio_source}"
-        else:
-            audio_hint = "当前 FFmpeg 无可用 AAC/AC3 编码器"
-        self.audio_hint_var = tk.StringVar(value=audio_hint)
         self.status_var = tk.StringVar(value="就绪")
         self.ffmpeg_var = tk.StringVar(
             value=f"FFmpeg：{ffmpeg_path}" if ffmpeg_path else "FFmpeg：未找到 ffmpeg.exe"
@@ -468,7 +286,7 @@ class VideoMergeApp:
 
     def _build_ui(self) -> None:
         self.root.title(APP_TITLE)
-        self.root.geometry("940x980")
+        self.root.geometry("940x940")
         self.root.minsize(780, 700)
 
         main = ttk.Frame(self.root, padding=12)
@@ -557,29 +375,13 @@ class VideoMergeApp:
             row=1, column=2, sticky="ew", pady=(6, 0)
         )
 
-        self.audio_check = ttk.Checkbutton(
-            output_frame,
-            text="重编码音频（自动统一音频参数；修复播放中途中断；视频仍流复制）",
-            variable=self.reencode_audio_var,
-        )
-        self.audio_check.grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0)
-        )
-        if self.audio_encoder is None:
-            self.audio_check.configure(state="disabled")
-        ttk.Label(
-            output_frame,
-            textvariable=self.audio_hint_var,
-            style="Hint.TLabel",
-        ).grid(row=2, column=2, sticky="e", pady=(8, 0))
-
         ttk.Label(
             output_frame,
             textvariable=self.output_path_var,
             style="Hint.TLabel",
             wraplength=850,
             justify="left",
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         # 4. 操作区
         action_frame = ttk.Frame(main)
@@ -653,16 +455,9 @@ class VideoMergeApp:
         )
 
         self._append_log(f"FFmpeg：{self.ffmpeg_path or '未找到'}")
-        if self.ffmpeg_full_path:
-            self._append_log(f"完整版 FFmpeg（重编码音频用）：{self.ffmpeg_full_path}")
-        else:
-            self._append_log(
-                "未找到完整版 FFmpeg：重编码音频将使用精简版 AC3，且无法统一不同的音频采样率/声道。"
-            )
         self._append_log("请选择输入文件夹；排序规则：按文件名自然排序（1, 2, 10 / 001, 002, 010）。")
         self._append_log("预览最多显示 100 个文件（前 80 个 + 最后 20 个），合并时会处理全部文件。")
         self._append_log("流复制不会重新编码；请确保输入视频的编码、分辨率、音频参数一致。")
-        self._append_log("如果合并后播放中途中断，可勾选“重编码音频”后再合并一次。")
 
     def _bind_events(self) -> None:
         self.input_entry.bind("<Return>", lambda _event: self.refresh_sources())
@@ -918,16 +713,6 @@ class VideoMergeApp:
             )
             return
 
-        reencode_audio = bool(self.reencode_audio_var.get())
-        if reencode_audio and not self.audio_encoder:
-            messagebox.showerror(
-                "无法重编码音频",
-                "当前 FFmpeg 没有可用的 AAC/AC3 音频编码器，无法执行重编码音频。\n"
-                "请换用完整版 FFmpeg，或取消勾选“重编码音频”。",
-                parent=self.root,
-            )
-            return
-
         # 输入框里的路径可能刚被粘贴/修改，但还没有按回车或点“刷新”。
         raw_input = clean_user_path(self.input_var.get())
         if not raw_input:
@@ -1001,24 +786,10 @@ class VideoMergeApp:
         self._append_log("=" * 72)
         self._append_log(f"开始合并：{len(files)} 个视频")
         self._append_log(f"最终输出：{output_path}")
-        if reencode_audio:
-            if self.ffmpeg_full_path:
-                self._append_log(
-                    "音频处理：重编码为 AAC，并自动统一音频参数（视频仍然流复制）"
-                )
-            else:
-                self._append_log(
-                    f"音频处理：重编码为 {self.audio_encoder.upper()}（视频仍然流复制）"
-                )
-                self._append_log(
-                    "提示：如果播放器不支持 MP4 中的 AC3，可把输出扩展名改成 .mkv。"
-                )
-        else:
-            self._append_log("音频处理：流复制（不重新编码）")
 
         worker = threading.Thread(
             target=self._merge_worker,
-            args=(list(files), output_path, reencode_audio, self.audio_encoder),
+            args=(list(files), output_path),
             daemon=True,
         )
         worker.start()
@@ -1033,206 +804,28 @@ class VideoMergeApp:
                 return temp_path
         raise RuntimeError("无法生成临时输出文件名。")
 
-    def _run_ffmpeg_process(self, cmd: List[str]) -> Tuple[int, List[str], bool]:
-        """运行 FFmpeg 并把日志实时送入界面，返回 (退出码, 最后几行, 是否取消)。"""
-        self.queue.put(("log", f"命令：{format_command(cmd)}", "cmd"))
-        self.queue.put(("log", "FFmpeg 开始输出：", None))
-
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        self.process = proc
-
-        if self.cancel_event.is_set():
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
-        last_lines: List[str] = []
-        if proc.stdout is not None:
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                if line:
-                    self.queue.put(("log", line, None))
-                    last_lines.append(line)
-                    if len(last_lines) > 8:
-                        del last_lines[:-8]
-                if self.cancel_event.is_set() and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-
-        return_code = proc.wait()
-        self.process = None
-        return return_code, last_lines, self.cancel_event.is_set()
-
-    @staticmethod
-    def _ffmpeg_error_detail(last_lines: List[str]) -> str:
-        for line in reversed(last_lines):
-            lower = line.lower()
-            if any(word in lower for word in ("permission denied", "error", "failed", "invalid")):
-                return line.strip()
-        return last_lines[-1].strip() if last_lines else ""
-
-    def _merge_worker(
-        self,
-        files: List[Path],
-        output_path: Path,
-        reencode_audio: bool,
-        audio_encoder: Optional[str],
-    ) -> None:
+    def _merge_worker(self, files: List[Path], output_path: Path) -> None:
         concat_path: Optional[Path] = None
         temp_output: Optional[Path] = None
-        norm_dir: Optional[Path] = None
         keep_temp = False
         cancelled = False
         success = False
         error_message = ""
+        last_lines: List[str] = []
 
         try:
-            concat_files = list(files)
-            target_audio: Optional[Tuple[str, str, int, int]] = None
-            final_ffmpeg = self.ffmpeg_path
-
-            if reencode_audio and self.ffmpeg_full_path:
-                final_ffmpeg = self.ffmpeg_full_path
-
-                if self.ffprobe_path:
-                    self.queue.put(("status", "正在检查音频参数…"))
-                    signatures: List[Optional[Tuple[str, str, int, int]]] = []
-                    for index, file in enumerate(files, start=1):
-                        if self.cancel_event.is_set():
-                            raise MergeCancelled()
-                        signatures.append(probe_audio_signature(self.ffprobe_path, file))
-                        if index == 1 or index % 25 == 0 or index == len(files):
-                            self.queue.put(("log", f"检查音频参数：{index}/{len(files)}"))
-
-                    if any(sig is None for sig in signatures):
-                        raise RuntimeError("检测到部分文件没有音频流，无法统一音频参数。")
-                    target_audio = choose_audio_target(signatures)
-                    if target_audio is None:
-                        raise RuntimeError("没有可用的音频流。")
-
-                    mismatches = [
-                        i for i, sig in enumerate(signatures) if sig != target_audio
-                    ]
-                    if mismatches:
-                        self.queue.put((
-                            "log",
-                            f"检测到 {len(mismatches)} 个文件音频参数不一致，"
-                            f"正在统一为 AAC {target_audio[2]}Hz / {target_audio[3]} 声道…",
-                        ))
-                        self.queue.put(("status", "正在统一音频参数…"))
-                        norm_dir = output_path.parent / f"{TEMP_PREFIX}norm_{uuid.uuid4().hex[:10]}"
-                        norm_dir.mkdir(parents=True, exist_ok=True)
-                        bitrate = "384k" if target_audio[3] > 2 else "192k"
-
-                        for count, index in enumerate(mismatches, start=1):
-                            if self.cancel_event.is_set():
-                                raise MergeCancelled()
-                            src = files[index]
-                            dst = norm_dir / f"{index + 1:05d}{src.suffix.lower() or '.mkv'}"
-                            self.queue.put((
-                                "log",
-                                f"统一音频参数 {count}/{len(mismatches)}：{src.name}",
-                            ))
-                            cmd_norm = [
-                                str(self.ffmpeg_full_path),
-                                "-hide_banner",
-                                "-nostdin",
-                                "-y",
-                                "-loglevel", "error",
-                                "-i", str(src),
-                                "-map", "0:v?",
-                                "-map", "0:a?",
-                                "-c:v", "copy",
-                                "-c:a", "aac",
-                                "-profile:a", "aac_low",
-                                "-ar", str(target_audio[2]),
-                                "-ac", str(target_audio[3]),
-                                "-b:a", bitrate,
-                                "-map_metadata", "0",
-                                str(dst),
-                            ]
-                            rc, lines, was_cancelled = self._run_ffmpeg_process(cmd_norm)
-                            if was_cancelled:
-                                raise MergeCancelled()
-                            if rc != 0:
-                                detail = self._ffmpeg_error_detail(lines)
-                                raise RuntimeError(
-                                    f"统一音频参数失败：{src.name}\n{detail}"
-                                )
-                            concat_files[index] = dst
-                        self.queue.put(("log", "音频参数统一完成。"))
-                else:
-                    self.queue.put((
-                        "log",
-                        "找不到 ffprobe，正在把所有音频统一为 AAC 44.1kHz 立体声…",
-                    ))
-                    self.queue.put(("status", "正在统一音频参数…"))
-                    target_audio = ("aac", "lc", 44100, 2)
-                    norm_dir = output_path.parent / f"{TEMP_PREFIX}norm_{uuid.uuid4().hex[:10]}"
-                    norm_dir.mkdir(parents=True, exist_ok=True)
-
-                    for index, src in enumerate(files, start=1):
-                        if self.cancel_event.is_set():
-                            raise MergeCancelled()
-                        dst = norm_dir / f"{index:05d}{src.suffix.lower() or '.mkv'}"
-                        self.queue.put((
-                            "log",
-                            f"统一音频参数 {index}/{len(files)}：{src.name}",
-                        ))
-                        cmd_norm = [
-                            str(self.ffmpeg_full_path),
-                            "-hide_banner",
-                            "-nostdin",
-                            "-y",
-                            "-loglevel", "error",
-                            "-i", str(src),
-                            "-map", "0:v?",
-                            "-map", "0:a?",
-                            "-c:v", "copy",
-                            "-c:a", "aac",
-                            "-profile:a", "aac_low",
-                            "-ar", "44100",
-                            "-ac", "2",
-                            "-b:a", "192k",
-                            "-map_metadata", "0",
-                            str(dst),
-                        ]
-                        rc, lines, was_cancelled = self._run_ffmpeg_process(cmd_norm)
-                        if was_cancelled:
-                            raise MergeCancelled()
-                        if rc != 0:
-                            detail = self._ffmpeg_error_detail(lines)
-                            raise RuntimeError(
-                                f"统一音频参数失败：{src.name}\n{detail}"
-                            )
-                        concat_files[index - 1] = dst
-                    self.queue.put(("log", "音频参数统一完成。"))
-
             # 生成 concat 列表。UTF-8 无 BOM，路径使用正斜杠。
             concat_path = output_path.with_name(
                 f"{TEMP_PREFIX}{uuid.uuid4().hex[:10]}.concat.txt"
             )
             with concat_path.open("w", encoding="utf-8", newline="\n") as handle:
-                for file in concat_files:
+                for file in files:
                     handle.write(f"file {ffconcat_quote(file)}\n")
 
             temp_output = self._make_temp_output(output_path)
 
             cmd = [
-                str(final_ffmpeg),
+                str(self.ffmpeg_path),
                 "-hide_banner",
                 "-nostdin",
                 "-y",
@@ -1241,37 +834,57 @@ class VideoMergeApp:
                 "-i", str(concat_path),
                 "-map", "0:v?",
                 "-map", "0:a?",
+                "-c", "copy",
+                str(temp_output),
             ]
-            if reencode_audio:
-                if self.ffmpeg_full_path and target_audio:
-                    bitrate = "384k" if target_audio[3] > 2 else "192k"
-                    cmd.extend([
-                        "-c:v", "copy",
-                        "-c:a", "aac",
-                        "-profile:a", "aac_low",
-                        "-ar", str(target_audio[2]),
-                        "-ac", str(target_audio[3]),
-                        "-b:a", bitrate,
-                    ])
-                else:
-                    if not audio_encoder:
-                        raise RuntimeError("没有可用的音频编码器（AAC/AC3）。")
-                    cmd.extend([
-                        "-c:v", "copy",
-                        "-c:a", audio_encoder,
-                        "-b:a", "192k",
-                    ])
-            else:
-                cmd.extend(["-c", "copy"])
-            cmd.append(str(temp_output))
 
-            self.queue.put(("status", "正在合并…"))
-            return_code, last_lines, cancelled = self._run_ffmpeg_process(cmd)
+            self.queue.put(("log", f"命令：{format_command(cmd)}", "cmd"))
+            self.queue.put(("log", "FFmpeg 开始输出：", None))
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self.process = proc
+
+            if self.cancel_event.is_set():
+                proc.terminate()
+
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        self.queue.put(("log", line, None))
+                        last_lines.append(line)
+                        if len(last_lines) > 8:
+                            del last_lines[:-8]
+                    if self.cancel_event.is_set() and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+
+            return_code = proc.wait()
+            cancelled = self.cancel_event.is_set()
 
             if cancelled:
                 error_message = "用户取消了合并。"
             elif return_code != 0:
-                detail = self._ffmpeg_error_detail(last_lines)
+                detail = ""
+                for line in reversed(last_lines):
+                    lower = line.lower()
+                    if any(word in lower for word in ("permission denied", "error", "failed", "invalid")):
+                        detail = line.strip()
+                        break
+                if not detail and last_lines:
+                    detail = last_lines[-1].strip()
                 error_message = f"FFmpeg 退出码：{return_code}"
                 if detail:
                     error_message += f"\n{detail}"
@@ -1294,9 +907,6 @@ class VideoMergeApp:
                         size_text = human_size(output_path.stat().st_size)
                         self.queue.put(("log", f"合并完成：{output_path}（{size_text}）", "ok"))
 
-        except MergeCancelled:
-            cancelled = True
-            error_message = "用户取消了合并。"
         except FileNotFoundError as exc:
             error_message = f"找不到 FFmpeg 或输入文件：\n{exc}"
         except OSError as exc:
@@ -1314,8 +924,6 @@ class VideoMergeApp:
                     temp_output.unlink(missing_ok=True)
                 except OSError:
                     pass
-            if norm_dir is not None:
-                shutil.rmtree(norm_dir, ignore_errors=True)
             self.process = None
 
             if not success and not cancelled and error_message:
@@ -1355,8 +963,6 @@ class VideoMergeApp:
                     text = item[1]
                     tag = item[2] if len(item) > 2 else None
                     self._append_log(str(text), tag)
-                elif kind == "status":
-                    self.status_var.set(str(item[1]))
                 elif kind == "done":
                     self._merge_finished(item[1])  # type: ignore[arg-type]
         except queue.Empty:
