@@ -8,7 +8,7 @@ FFmpeg 视频合并工具（Tkinter GUI）
 3. 合并前最多预览 100 个文件：前 80 个 + 最后 20 个；
 4. 输出文件名、输出文件夹均可修改，默认使用输入文件夹名 + 第一个视频的扩展名；
 5. 调用 FFmpeg concat demuxer 合并；默认视频和音频都流复制（-c copy），不重新编码；
-6. 可选“重编码音频”：视频仍然流复制，音频重新编码为 AAC/AC3；会自动检测并统一不一致的音频采样率/声道，用于修复播放中途中断/时间戳异常；
+6. 可选“重编码音频”：只重编码音频参数不一致的文件；统一后最终合并直接流复制音频，不再二次编码；视频始终流复制；
 7. 在界面中实时显示 FFmpeg 日志；
 8. 重复选择同一文件夹时，会自动排除与默认输出同名的旧合并结果。
 
@@ -1004,7 +1004,7 @@ class VideoMergeApp:
         if reencode_audio:
             if self.ffmpeg_full_path:
                 self._append_log(
-                    "音频处理：重编码为 AAC，并自动统一音频参数（视频仍然流复制）"
+                    "音频处理：自动统一音频参数（只重编码不一致的文件；视频仍然流复制）"
                 )
             else:
                 self._append_log(
@@ -1098,6 +1098,7 @@ class VideoMergeApp:
         cancelled = False
         success = False
         error_message = ""
+        normalized_audio = False
 
         try:
             concat_files = list(files)
@@ -1173,6 +1174,7 @@ class VideoMergeApp:
                                     f"统一音频参数失败：{src.name}\n{detail}"
                                 )
                             concat_files[index] = dst
+                        normalized_audio = True
                         self.queue.put(("log", "音频参数统一完成。"))
                 else:
                     self.queue.put((
@@ -1219,6 +1221,7 @@ class VideoMergeApp:
                                 f"统一音频参数失败：{src.name}\n{detail}"
                             )
                         concat_files[index - 1] = dst
+                    normalized_audio = True
                     self.queue.put(("log", "音频参数统一完成。"))
 
             # 生成 concat 列表。UTF-8 无 BOM，路径使用正斜杠。
@@ -1244,15 +1247,25 @@ class VideoMergeApp:
             ]
             if reencode_audio:
                 if self.ffmpeg_full_path and target_audio:
-                    bitrate = "384k" if target_audio[3] > 2 else "192k"
-                    cmd.extend([
-                        "-c:v", "copy",
-                        "-c:a", "aac",
-                        "-profile:a", "aac_low",
-                        "-ar", str(target_audio[2]),
-                        "-ac", str(target_audio[3]),
-                        "-b:a", bitrate,
-                    ])
+                    if normalized_audio:
+                        self.queue.put((
+                            "log",
+                            "音频参数已统一，最终合并直接流复制音频，不再二次编码。",
+                        ))
+                        cmd.extend([
+                            "-c:v", "copy",
+                            "-c:a", "copy",
+                        ])
+                    else:
+                        bitrate = "384k" if target_audio[3] > 2 else "192k"
+                        cmd.extend([
+                            "-c:v", "copy",
+                            "-c:a", "aac",
+                            "-profile:a", "aac_low",
+                            "-ar", str(target_audio[2]),
+                            "-ac", str(target_audio[3]),
+                            "-b:a", bitrate,
+                        ])
                 else:
                     if not audio_encoder:
                         raise RuntimeError("没有可用的音频编码器（AAC/AC3）。")
